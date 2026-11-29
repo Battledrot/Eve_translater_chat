@@ -1,15 +1,13 @@
 @echo off
 cd /d "%~dp0"
 
-:: Ищем процесс, занимающий порт 8765, и завершаем его
+:: Завершаем предыдущую копию агента, если порт 8765 занят
 for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":8765" ^| findstr "LISTENING"') do (
-    echo Закрываем предыдущую копию агента (PID %%a)...
     taskkill /F /PID %%a >nul 2>&1
 )
 
-:: Небольшая пауза, чтобы Windows освободила сокет
 timeout /t 1 /nobreak >nul
 
+:: Открываем интерфейс в браузере и запускаем агент в фоне без окна консоли
 start "" "index.html"
-.venv\Scripts\python.exe agent.py
-pause
+start "" ".venv\Scripts\pythonw.exe" agent.py
