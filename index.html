@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <title>EVE Chat Translator</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background-color: #0b0e11;
+      color: #d0d7de;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      background: #13181f;
+      padding: 10px 16px;
+      border-bottom: 1px solid #232c37;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 14px;
+    }
+    .status { display: flex; align-items: center; gap: 8px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #d9534f; }
+    .dot.online { background: #3fb950; box-shadow: 0 0 8px #3fb950; }
+    #chat-feed {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .msg {
+      background: #141a22;
+      border-left: 3px solid #2f81f7;
+      padding: 8px 12px;
+      border-radius: 4px;
+    }
+    .msg-meta {
+      font-size: 12px;
+      color: #7d8590;
+      margin-bottom: 4px;
+    }
+    .channel-tag {
+      background: #1f2937;
+      color: #58a6ff;
+      padding: 1px 6px;
+      border-radius: 3px;
+      margin-right: 6px;
+      font-weight: 600;
+    }
+    .msg-ru { font-size: 15px; color: #f0f6fc; line-height: 1.4; }
+    .msg-en { font-size: 12px; color: #8b949e; margin-top: 3px; }
+    .input-area {
+      background: #13181f;
+      border-top: 1px solid #232c37;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .clipboard-banner {
+      font-size: 13px;
+      color: #3fb950;
+      min-height: 18px;
+    }
+    .input-row { display: flex; gap: 8px; }
+    input {
+      flex: 1;
+      background: #0d1117;
+      border: 1px solid #30363d;
+      color: #fff;
+      padding: 10px 12px;
+      border-radius: 4px;
+      font-size: 15px;
+      outline: none;
+    }
+    input:focus { border-color: #58a6ff; }
+    button {
+      background: #238636;
+      color: #fff;
+      border: none;
+      padding: 0 18px;
+      border-radius: 4px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #2ea043; }
+  </style>
+</head>
+<body>
+
+<header>
+  <div><strong>EVE Online</strong> — Чат-переводчик</div>
+  <div class="status">
+    <div id="status-dot" class="dot"></div>
+    <span id="status-text">Отключено</span>
+  </div>
+</header>
+
+<div id="chat-feed"></div>
+
+<div class="input-area">
+  <div id="clipboard-info" class="clipboard-banner"></div>
+  <div class="input-row">
+    <input type="text" id="ru-input" placeholder="Напишите по-русски и нажмите Enter (перевод сразу скопируется в буфер)..." />
+    <button id="send-btn">Перевести</button>
+  </div>
+</div>
+
+<script>
+  const feed = document.getElementById("chat-feed");
+  const input = document.getElementById("ru-input");
+  const sendBtn = document.getElementById("send-btn");
+  const clipInfo = document.getElementById("clipboard-info");
+  const dot = document.getElementById("status-dot");
+  const statusText = document.getElementById("status-text");
+
+  let ws;
+
+  function connect() {
+    ws = new WebSocket("ws://127.0.0.1:8765");
+
+    ws.onopen = () => {
+      dot.classList.add("online");
+      statusText.textContent = "Агент подключён";
+    };
+
+    ws.onclose = () => {
+      dot.classList.remove("online");
+      statusText.textContent = "Переподключение...";
+      setTimeout(connect, 2000);
+    };
+
+    ws.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+
+      if (data.type === "incoming") {
+        const div = document.createElement("div");
+        div.className = "msg";
+        div.innerHTML = `
+          <div class="msg-meta">
+            <span class="channel-tag">${data.channel}</span>
+            <strong>${data.pilot}</strong> · ${data.time}
+          </div>
+          <div class="msg-ru">${data.translated}</div>
+          <div class="msg-en">${data.original}</div>
+        `;
+        feed.appendChild(div);
+        feed.scrollTop = feed.scrollHeight;
+      }
+
+      if (data.type === "outgoing_ready") {
+        clipInfo.textContent = `✓ Скопировано в буфер (жми Ctrl+V в игре): "${data.translated}"`;
+      }
+    };
+  }
+
+  function sendMessage() {
+    const text = input.value.trim();
+    if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: "outgoing", text }));
+    input.value = "";
+  }
+
+  sendBtn.addEventListener("click", sendMessage);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") sendMessage();
+  });
+
+  connect();
+</script>
+</body>
+</html>
