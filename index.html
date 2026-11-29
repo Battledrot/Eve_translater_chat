@@ -45,9 +45,26 @@
       color: #fff;
       border-color: #388bfd;
     }
-    .status { display: flex; align-items: center; gap: 8px; }
+    .status { display: flex; align-items: center; gap: 10px; }
     .dot { width: 10px; height: 10px; border-radius: 50%; background: #d9534f; }
     .dot.online { background: #3fb950; box-shadow: 0 0 8px #3fb950; }
+    .stop-btn {
+      background: #da3633;
+      color: #fff;
+      border: 1px solid #f85149;
+      padding: 4px 10px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .stop-btn:hover { background: #b62324; }
+    .stop-btn:disabled {
+      background: #21262d;
+      border-color: #30363d;
+      color: #6e7681;
+      cursor: not-allowed;
+    }
     #chat-feed {
       flex: 1;
       overflow-y: auto;
@@ -131,6 +148,7 @@
   <div class="status">
     <div id="status-dot" class="dot"></div>
     <span id="status-text">Отключено</span>
+    <button id="stop-agent-btn" class="stop-btn" disabled>Остановить агент</button>
   </div>
 </header>
 
@@ -153,6 +171,7 @@
   const channelBar = document.getElementById("channel-bar");
   const input = document.getElementById("ru-input");
   const sendBtn = document.getElementById("send-btn");
+  const stopBtn = document.getElementById("stop-agent-btn");
   const clipInfo = document.getElementById("clipboard-info");
   const dot = document.getElementById("status-dot");
   const statusText = document.getElementById("status-text");
@@ -160,6 +179,7 @@
   let activeChannel = "ALL";
   const knownChannels = new Set(["ALL"]);
   let ws;
+  let manuallyStopped = false;
 
   function setChannelFilter(channel) {
     activeChannel = channel;
@@ -186,21 +206,36 @@
   channelBar.querySelector('[data-channel="ALL"]').addEventListener("click", () => setChannelFilter("ALL"));
 
   function connect() {
+    if (manuallyStopped) return;
     ws = new WebSocket("ws://127.0.0.1:8765");
 
     ws.onopen = () => {
       dot.classList.add("online");
       statusText.textContent = "Агент подключён";
+      stopBtn.disabled = false;
     };
 
     ws.onclose = () => {
       dot.classList.remove("online");
-      statusText.textContent = "Переподключение...";
-      setTimeout(connect, 2000);
+      stopBtn.disabled = true;
+      if (manuallyStopped) {
+        statusText.textContent = "Агент остановлен";
+      } else {
+        statusText.textContent = "Переподключение...";
+        setTimeout(connect, 2000);
+      }
     };
 
     ws.onmessage = (event) => {
       const data = JSON.parse(event.data);
+
+      if (data.type === "stopped") {
+        manuallyStopped = true;
+        dot.classList.remove("online");
+        statusText.textContent = "Агент остановлен";
+        stopBtn.disabled = true;
+        return;
+      }
 
       if (data.type === "incoming") {
         ensureChannelButton(data.channel);
@@ -237,6 +272,12 @@
     ws.send(JSON.stringify({ type: "outgoing", text }));
     input.value = "";
   }
+
+  stopBtn.addEventListener("click", () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    manuallyStopped = true;
+    ws.send(JSON.stringify({ type: "shutdown" }));
+  });
 
   sendBtn.addEventListener("click", sendMessage);
   input.addEventListener("keydown", (e) => {

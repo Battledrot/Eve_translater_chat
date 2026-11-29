@@ -1,6 +1,7 @@
 import asyncio
 from collections import deque
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -13,7 +14,6 @@ LOG_LINE_RE = re.compile(r"\[\s*(\d{4}\.\d{2}\.\d{2}\s+\d{2}:\d{2}:\d{2})\s*\]\s
 CYRILLIC_RE = re.compile(r"[а-яА-ЯёЁ]")
 EVE_URL_RE = re.compile(r"<url=[^>]+>(.*?)</url>", re.IGNORECASE)
 
-# Базовый словарь сленга EVE (EN -> RU)
 EVE_SLANG_EN_RU = {
     r"\bpoint(ed|s)?\b": "поинт",
     r"\bscram(med|s)?\b": "скребок",
@@ -47,7 +47,6 @@ backup_ru_en = MyMemoryTranslator(source="ru-RU", target="en-GB")
 
 
 def protect_eve_tags(text: str) -> tuple[str, list[str]]:
-    """Извлекает читаемый текст из <url=...>Название</url> и защищает его от искажения переводчиком."""
     protected_items = []
 
     def replacer(match):
@@ -61,7 +60,6 @@ def protect_eve_tags(text: str) -> tuple[str, list[str]]:
 
 
 def restore_eve_tags(text: str, protected_items: list[str]) -> str:
-    """Возвращает защищённые названия систем/кораблей обратно в текст."""
     for idx, label in enumerate(protected_items):
         token = f"EVETAG{idx}END"
         text = re.sub(re.escape(token), f"[{label}]", text, flags=re.IGNORECASE)
@@ -69,7 +67,6 @@ def restore_eve_tags(text: str, protected_items: list[str]) -> str:
 
 
 def apply_eve_slang(text: str) -> str:
-    """Подставляет понятный игровой сленг перед переводом с английского."""
     for pattern, replacement in EVE_SLANG_EN_RU.items():
         text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
     return text
@@ -80,7 +77,6 @@ def detect_direction(text: str) -> str:
 
 
 def translate_auto(raw_text: str) -> tuple[str, str, str]:
-    """Возвращает (переведённый_текст, очищенный_оригинал, направление)."""
     protected_text, tags = protect_eve_tags(raw_text)
     clean_original = restore_eve_tags(protected_text, tags)
 
@@ -203,6 +199,13 @@ async def ws_handler(websocket):
     try:
         async for raw_msg in websocket:
             data = json.loads(raw_msg)
+
+            if data.get("type") == "shutdown":
+                print("Получена команда остановки из веб-интерфейса. Завершение работы...")
+                await websocket.send(json.dumps({"type": "stopped"}, ensure_ascii=False))
+                await asyncio.sleep(0.2)
+                os._exit(0)
+
             if data.get("type") == "outgoing":
                 input_text = data.get("text", "").strip()
                 if input_text:
@@ -219,7 +222,7 @@ async def ws_handler(websocket):
                         "direction": lang_badge
                     }, ensure_ascii=False))
     finally:
-        CONNECTED_CLIENTS.remove(websocket)
+        CONNECTED_CLIENTS.discard(websocket)
         print("Веб-интерфейс отключён")
 
 
