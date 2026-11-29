@@ -11,6 +11,30 @@ from deep_translator import GoogleTranslator, MyMemoryTranslator
 LOGS_DIR = Path(r"C:\Users\Alexander\Documents\EVE\logs\Chatlogs")
 LOG_LINE_RE = re.compile(r"\[\s*(\d{4}\.\d{2}\.\d{2}\s+\d{2}:\d{2}:\d{2})\s*\]\s*(.+?)\s*>\s*(.+)")
 CYRILLIC_RE = re.compile(r"[а-яА-ЯёЁ]")
+EVE_URL_RE = re.compile(r"<url=[^>]+>(.*?)</url>", re.IGNORECASE)
+
+# Базовый словарь сленга EVE (EN -> RU)
+EVE_SLANG_EN_RU = {
+    r"\bpoint(ed|s)?\b": "поинт",
+    r"\bscram(med|s)?\b": "скребок",
+    r"\bweb(bed|s)?\b": "сетка",
+    r"\bneut(ed|s|ing)?\b": "нейтрик",
+    r"\bcyno\b": "цина",
+    r"\bbubble(s)?\b": "бубль",
+    r"\bgate is red\b": "гайка красная (не прыгать)",
+    r"\bgate is green\b": "гайка зелёная (можно прыгать)",
+    r"\balign(ed|ing)?\b": "разгон",
+    r"\blogi(s)?\b": "логисты",
+    r"\bblob\b": "блоб (большой флот)",
+    r"\bgank(ed|ers)?\b": "ганк",
+    r"\bpod(ded)?\b": "капсула (под)",
+    r"\bcloaky\b": "клочник",
+    r"\blocal spike\b": "резкий скачок локала",
+    r"\bprimary\b": "праймари (основная цель)",
+    r"\bsecondary\b": "секондари (вторая цель)",
+    r"\boverheat\b": "перегрев",
+    r"\bcap(acitor)?\b": "капа",
+}
 
 CONNECTED_CLIENTS = set()
 SEEN_MESSAGES = deque(maxlen=200)
@@ -22,39 +46,70 @@ backup_en_ru = MyMemoryTranslator(source="en-GB", target="ru-RU")
 backup_ru_en = MyMemoryTranslator(source="ru-RU", target="en-GB")
 
 
+def protect_eve_tags(text: str) -> tuple[str, list[str]]:
+    """Извлекает читаемый текст из <url=...>Название</url> и защищает его от искажения переводчиком."""
+    protected_items = []
+
+    def replacer(match):
+        label = match.group(1)
+        token = f"EVETAG{len(protected_items)}END"
+        protected_items.append(label)
+        return token
+
+    clean_text = EVE_URL_RE.sub(replacer, text)
+    return clean_text, protected_items
+
+
+def restore_eve_tags(text: str, protected_items: list[str]) -> str:
+    """Возвращает защищённые названия систем/кораблей обратно в текст."""
+    for idx, label in enumerate(protected_items):
+        token = f"EVETAG{idx}END"
+        text = re.sub(re.escape(token), f"[{label}]", text, flags=re.IGNORECASE)
+    return text
+
+
+def apply_eve_slang(text: str) -> str:
+    """Подставляет понятный игровой сленг перед переводом с английского."""
+    for pattern, replacement in EVE_SLANG_EN_RU.items():
+        text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
+    return text
+
+
 def detect_direction(text: str) -> str:
-    """Если в тексте есть русские буквы — переводим на английский, иначе — на русский."""
     return "ru_to_en" if CYRILLIC_RE.search(text) else "en_to_ru"
 
 
-def translate_auto(text: str) -> tuple[str, str]:
-    """Возвращает кортеж (переведённый_текст, направление)."""
-    direction = detect_direction(text)
-    cache_key = (direction, text.lower())
+def translate_auto(raw_text: str) -> tuple[str, str, str]:
+    """Возвращает (переведённый_текст, очищенный_оригинал, направление)."""
+    protected_text, tags = protect_eve_tags(raw_text)
+    clean_original = restore_eve_tags(protected_text, tags)
+
+    direction = detect_direction(protected_text)
+    cache_key = (direction, clean_original.lower())
 
     if cache_key in TRANSLATION_CACHE:
-        return TRANSLATION_CACHE[cache_key], direction
+        return TRANSLATION_CACHE[cache_key], clean_original, direction
 
+    text_for_api = apply_eve_slang(protected_text) if direction == "en_to_ru" else protected_text
     time.sleep(0.25)
 
     try:
         if direction == "en_to_ru":
-            result = google_to_ru.translate(text)
+            result = google_to_ru.translate(text_for_api)
         else:
-            result = google_to_en.translate(text)
+            result = google_to_en.translate(text_for_api)
     except Exception:
         try:
             if direction == "en_to_ru":
-                result = backup_en_ru.translate(text)
+                result = backup_en_ru.translate(text_for_api)
             else:
-                result = backup_ru_en.translate(text)
+                result = backup_ru_en.translate(text_for_api)
         except Exception as e2:
-            return f"[Серверы перевода временно заняты: {e2}] {text}", direction
+            return f"[Серверы перевода заняты: {e2}] {clean_original}", clean_original, direction
 
-    if result:
-        TRANSLATION_CACHE[cache_key] = result
-        return result, direction
-    return text, direction
+    final_text = restore_eve_tags(result or text_for_api, tags)
+    TRANSLATION_CACHE[cache_key] = final_text
+    return final_text, clean_original, direction
 
 
 def decode_eve_bytes(raw_bytes: bytes) -> str:
@@ -121,18 +176,18 @@ async def watch_chatlogs():
                                     continue
                                 SEEN_MESSAGES.append(msg_key)
 
-                                translated, direction = await asyncio.to_thread(
+                                translated, clean_orig, direction = await asyncio.to_thread(
                                     translate_auto, msg
                                 )
                                 lang_badge = "RU → EN" if direction == "ru_to_en" else "EN → RU"
-                                print(f"[{channel_name} | {lang_badge}] {pilot}: {msg} -> {translated}")
+                                print(f"[{channel_name} | {lang_badge}] {pilot}: {clean_orig} -> {translated}")
 
                                 await broadcast({
                                     "type": "incoming",
                                     "channel": channel_name,
                                     "time": timestamp.split(" ")[1],
                                     "pilot": pilot,
-                                    "original": msg,
+                                    "original": clean_orig,
                                     "translated": translated,
                                     "direction": lang_badge
                                 })
@@ -151,7 +206,7 @@ async def ws_handler(websocket):
             if data.get("type") == "outgoing":
                 input_text = data.get("text", "").strip()
                 if input_text:
-                    translated_text, direction = await asyncio.to_thread(
+                    translated_text, clean_orig, direction = await asyncio.to_thread(
                         translate_auto, input_text
                     )
                     pyperclip.copy(translated_text)
@@ -159,7 +214,7 @@ async def ws_handler(websocket):
 
                     await websocket.send(json.dumps({
                         "type": "outgoing_ready",
-                        "original": input_text,
+                        "original": clean_orig,
                         "translated": translated_text,
                         "direction": lang_badge
                     }, ensure_ascii=False))
