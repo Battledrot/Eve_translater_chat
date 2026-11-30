@@ -17,6 +17,18 @@ CYRILLIC_RE = re.compile(r"[а-яА-ЯёЁ]")
 LETTER_RE = re.compile(r"[a-zA-Zа-яА-ЯёЁ]")
 EVE_URL_RE = re.compile(r"<url=[^>]+>(.*?)</url>", re.IGNORECASE)
 
+# Паттерны спама для канала Local (отсеиваются ДО обращения к API перевода)
+LOCAL_SPAM_RE = re.compile(
+    r"("
+    r"hyper\s*net|hyper\s*grid|cheapest\s+nodes?|buy\s+a\s+ticket|pop\s+it|"
+    r"<url=contract:|"
+    r"\b(wtb|wts|wtt|courier)\b|"
+    r"\b\d+/(8|16|48|512)\b|"  # Слоты HyperNet (4/8, 9/16, 10/16 и т.д.)
+    r"[-=*]{6,}"               # Спам-разделители вида -------- или ********
+    r")",
+    re.IGNORECASE
+)
+
 SKIP_TRANSLATE_SET = {
     "o7", "07", "gf", "gg", "x", "+", "-", "?", "!", "ok", "ty", "thx", "np",
     "lol", "lmao", "brb", "afk", "wtb", "wts", "wtt", "fc", "dd", "logi"
@@ -48,6 +60,7 @@ EVE_SLANG_EN_RU = {
 
 CONNECTED_CLIENTS = set()
 SEEN_MESSAGES = deque(maxlen=300)
+RECENT_LOCAL_SPAM_CHECK = {}  # (pilot, clean_text) -> timestamp
 TRANSLATION_CACHE = {}
 
 RATE_LOCK = threading.Lock()
@@ -57,6 +70,34 @@ MIN_REQUEST_INTERVAL = 0.5
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 }
+
+
+def is_local_spam(channel_name: str, pilot: str, raw_msg: str) -> bool:
+    if channel_name.lower() != "local":
+        return False
+
+    # 1. Проверка на HyperNet, контракты и торговые шаблоны
+    if LOCAL_SPAM_RE.search(raw_msg):
+        return True
+
+    # 2. Антифлуд: если пилот повторяет одно и то же сообщение в Local чаще раза в 5 минут
+    normalized = EVE_URL_RE.sub(r"\1", raw_msg).strip().lower()
+    now = time.monotonic()
+    key = (pilot.lower(), normalized)
+    last_seen = RECENT_LOCAL_SPAM_CHECK.get(key)
+    RECENT_LOCAL_SPAM_CHECK[key] = now
+
+    # Подчищаем старые записи, чтобы словарь не рос
+    if len(RECENT_LOCAL_SPAM_CHECK) > 500:
+        cutoff = now - 300
+        for k, ts in list(RECENT_LOCAL_SPAM_CHECK.items()):
+            if ts < cutoff:
+                del RECENT_LOCAL_SPAM_CHECK[k]
+
+    if last_seen is not None and (now - last_seen) < 300:
+        return True
+
+    return False
 
 
 def wait_rate_limit():
@@ -86,7 +127,6 @@ def translate_via_google_gtx(text: str, src: str, tgt: str) -> str | None:
 
 def translate_via_mymemory(text: str, src: str, tgt: str) -> str | None:
     q = urllib.parse.quote(text)
-    # Параметр de повышает дневной бесплатный лимит MyMemory с 5k до 50k символов
     url = f"https://api.mymemory.translated.net/get?q={q}&langpair={src}|{tgt}&de=eve.chat.translator@example.com"
     data = http_get_json(url)
     if data and data.get("responseStatus") == 200:
@@ -245,6 +285,10 @@ async def watch_chatlogs():
                                 if msg_key in SEEN_MESSAGES:
                                     continue
                                 SEEN_MESSAGES.append(msg_key)
+
+                                # Отсекаем житовский спам до запроса в API
+                                if is_local_spam(channel_name, pilot, msg):
+                                    continue
 
                                 translated, clean_orig, direction = await asyncio.to_thread(
                                     translate_auto, msg
