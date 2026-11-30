@@ -3,6 +3,7 @@ from collections import deque
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 import pyperclip
@@ -12,7 +13,14 @@ from deep_translator import GoogleTranslator, MyMemoryTranslator
 LOGS_DIR = Path(r"C:\Users\Alexander\Documents\EVE\logs\Chatlogs")
 LOG_LINE_RE = re.compile(r"\[\s*(\d{4}\.\d{2}\.\d{2}\s+\d{2}:\d{2}:\d{2})\s*\]\s*(.+?)\s*>\s*(.+)")
 CYRILLIC_RE = re.compile(r"[а-яА-ЯёЁ]")
+LETTER_RE = re.compile(r"[a-zA-Zа-яА-ЯёЁ]")
 EVE_URL_RE = re.compile(r"<url=[^>]+>(.*?)</url>", re.IGNORECASE)
+
+# Сообщения, которые не требуют обращения к серверам перевода
+SKIP_TRANSLATE_SET = {
+    "o7", "07", "gf", "gg", "x", "+", "-", "?", "!", "ok", "ty", "thx", "np",
+    "lol", "lmao", "brb", "afk", "wtb", "wts", "wtt", "fc", "dd", "logi"
+}
 
 EVE_SLANG_EN_RU = {
     r"\bpoint(ed|s)?\b": "поинт",
@@ -37,13 +45,28 @@ EVE_SLANG_EN_RU = {
 }
 
 CONNECTED_CLIENTS = set()
-SEEN_MESSAGES = deque(maxlen=200)
+SEEN_MESSAGES = deque(maxlen=300)
 TRANSLATION_CACHE = {}
+
+# Потокобезопасный ограничитель частоты запросов (не чаще 1 запроса в 0.85 сек)
+RATE_LOCK = threading.Lock()
+LAST_REQUEST_TIME = 0.0
+MIN_REQUEST_INTERVAL = 0.85
 
 google_to_ru = GoogleTranslator(source="auto", target="ru")
 google_to_en = GoogleTranslator(source="auto", target="en")
 backup_en_ru = MyMemoryTranslator(source="en-GB", target="ru-RU")
 backup_ru_en = MyMemoryTranslator(source="ru-RU", target="en-GB")
+
+
+def wait_rate_limit():
+    global LAST_REQUEST_TIME
+    with RATE_LOCK:
+        now = time.monotonic()
+        elapsed = now - LAST_REQUEST_TIME
+        if elapsed < MIN_REQUEST_INTERVAL:
+            time.sleep(MIN_REQUEST_INTERVAL - elapsed)
+        LAST_REQUEST_TIME = time.monotonic()
 
 
 def protect_eve_tags(text: str) -> tuple[str, list[str]]:
@@ -79,29 +102,43 @@ def detect_direction(text: str) -> str:
 def translate_auto(raw_text: str) -> tuple[str, str, str]:
     protected_text, tags = protect_eve_tags(raw_text)
     clean_original = restore_eve_tags(protected_text, tags)
-
     direction = detect_direction(protected_text)
-    cache_key = (direction, clean_original.lower())
 
+    # Не тратим лимит запросов на цифры, смайлы, "o7", "gf", "+" и т.п.
+    stripped_check = re.sub(r"EVETAG\d+END", "", protected_text).strip().lower()
+    if not LETTER_RE.search(stripped_check) or stripped_check in SKIP_TRANSLATE_SET:
+        return clean_original, clean_original, direction
+
+    cache_key = (direction, clean_original.lower())
     if cache_key in TRANSLATION_CACHE:
         return TRANSLATION_CACHE[cache_key], clean_original, direction
 
     text_for_api = apply_eve_slang(protected_text) if direction == "en_to_ru" else protected_text
-    time.sleep(0.25)
 
-    try:
-        if direction == "en_to_ru":
-            result = google_to_ru.translate(text_for_api)
-        else:
-            result = google_to_en.translate(text_for_api)
-    except Exception:
+    result = None
+    # 1. Пробуем Google с соблюдением очереди и одной повторной попыткой при паузе
+    for attempt in range(2):
+        wait_rate_limit()
+        try:
+            if direction == "en_to_ru":
+                result = google_to_ru.translate(text_for_api)
+            else:
+                result = google_to_en.translate(text_for_api)
+            if result:
+                break
+        except Exception:
+            time.sleep(2.0 * (attempt + 1))
+
+    # 2. Если Google временно недоступен — пробуем MyMemory с паузой
+    if not result:
+        wait_rate_limit()
         try:
             if direction == "en_to_ru":
                 result = backup_en_ru.translate(text_for_api)
             else:
                 result = backup_ru_en.translate(text_for_api)
-        except Exception as e2:
-            return f"[Серверы перевода заняты: {e2}] {clean_original}", clean_original, direction
+        except Exception:
+            return f"[Пауза лимита API] {clean_original}", clean_original, direction
 
     final_text = restore_eve_tags(result or text_for_api, tags)
     TRANSLATION_CACHE[cache_key] = final_text
